@@ -7,7 +7,8 @@ ARG IPERF3_VERSION
 LABEL maintainer="mikaeloduh"
 LABEL description="Minimal iperf3 image based on Alpine"
 
-RUN apk add --no-cache "iperf3${IPERF3_VERSION:+=$IPERF3_VERSION}"
+RUN apk upgrade --no-cache \
+    && apk add --no-cache "iperf3${IPERF3_VERSION:+=$IPERF3_VERSION}"
 
 RUN adduser -D -u 1000 iperfuser
 USER iperfuser
