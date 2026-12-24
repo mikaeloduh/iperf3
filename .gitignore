@@ -1,0 +1,2 @@
+# Keep the repository's smoke test visible even if scripts/ is ignored globally.
+!/scripts/

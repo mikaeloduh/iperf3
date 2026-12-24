@@ -9,7 +9,7 @@
       "customType": "regex",
       "managerFilePatterns": ["/^Dockerfile$/"],
       "matchStrings": [
-        "FROM alpine:(?<alpineVersion>\\d+\\.\\d+)[^\\n]*[\\s\\S]*?ARG IPERF3_VERSION=(?<currentValue>[^\\s]+)"
+        "(?:^|\\r?\\n)FROM[ \\t]+alpine:(?<alpineVersion>\\d+\\.\\d+)[^\\r\\n]*\\s+# renovate: iperf3=(?<currentValue>\\S+)"
       ],
       "datasourceTemplate": "apk",
       "depNameTemplate": "iperf3",

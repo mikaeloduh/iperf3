@@ -22,8 +22,32 @@ env:
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
+  resolve-version:
+    name: Resolve iperf3 version
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.iperf3.outputs.version }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Resolve iperf3 from the Alpine base image
+        id: iperf3
+        run: |
+          base_image=$(awk '$1 == "FROM" { print $2; exit }' Dockerfile)
+          package=$(docker run --rm "$base_image" sh -ec 'apk add --no-cache iperf3 >&2; apk info -e -v iperf3')
+          if [[ ! "$package" =~ ^iperf3-([0-9][a-zA-Z0-9._-]*-r[0-9]+)$ ]]; then
+            echo "Unexpected iperf3 package version: $package" >&2
+            exit 1
+          fi
+          echo "version=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
+
   build-bases:
     name: Build ${{ matrix.platform }}
+    needs: resolve-version
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -40,12 +64,6 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v7
 
-      - name: Extract Version
-        id: get_version
-        run: |
-          VERSION=$(sed -n 's/^ARG IPERF3_VERSION=//p' Dockerfile)
-          echo "APP_VERSION=$VERSION" >> $GITHUB_ENV
-
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
 
@@ -56,13 +74,14 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Build and load (AMD64 only)
-        if: matrix.platform == 'linux/amd64'
+      - name: Build and load native test image
         uses: docker/build-push-action@v7
         with:
           context: .
           load: true
-          platforms: linux/amd64
+          # Load only the runner's native variant. The ARM release also includes ARMv7.
+          platforms: linux/${{ matrix.tag-suffix }}
+          build-args: IPERF3_VERSION=${{ needs.resolve-version.outputs.version }}
           tags: 'local-test:latest'
           cache-from: type=gha,scope=${{ matrix.tag-suffix }}
           cache-to: type=gha,mode=max,scope=${{ matrix.tag-suffix }}
@@ -95,6 +114,10 @@ jobs:
           vuln-type: 'os,library'
           severity: 'CRITICAL,HIGH'
 
+      - name: Test native image
+        timeout-minutes: 2
+        run: ./scripts/smoke-test.sh local-test:latest
+
       - name: Build and Push by Digest
         id: build
         if: github.event_name != 'pull_request'
@@ -102,6 +125,7 @@ jobs:
         with:
           context: .
           platforms: ${{ matrix.platform }}
+          build-args: IPERF3_VERSION=${{ needs.resolve-version.outputs.version }}
           provenance: false
           sbom: false
           outputs: type=image,name=${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
@@ -126,7 +150,7 @@ jobs:
           retention-days: 1
 
   merge-tags:
-    needs: build-bases
+    needs: [resolve-version, build-bases]
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     permissions:
@@ -141,11 +165,6 @@ jobs:
 
       - name: Install Cosign
         uses: sigstore/cosign-installer@v4.1.4
-
-      - name: Extract Version
-        run: |
-          VERSION=$(sed -n 's/^ARG IPERF3_VERSION=//p' Dockerfile)
-          echo "APP_VERSION=$VERSION" >> $GITHUB_ENV
 
       - name: Download Digests
         uses: actions/download-artifact@v8
@@ -165,12 +184,14 @@ jobs:
 
       - name: Create Manifest and Push
         id: manifest
+        env:
+          APP_VERSION: ${{ needs.resolve-version.outputs.version }}
         run: |
           DIGESTS=$(printf '${{ env.IMAGE_NAME }}@sha256:%s ' $(ls /tmp/digests))
           
           TAG_LATEST="${{ env.IMAGE_NAME }}:latest"
-          TAG_VER="${{ env.IMAGE_NAME }}:${{ env.APP_VERSION }}"
-          TAG_FULL="${{ env.IMAGE_NAME }}:${{ env.APP_VERSION }}-${GITHUB_SHA::7}"
+          TAG_VER="${{ env.IMAGE_NAME }}:${APP_VERSION}"
+          TAG_FULL="${{ env.IMAGE_NAME }}:${APP_VERSION}-${GITHUB_SHA::7}"
           
           docker buildx imagetools create -t $TAG_LATEST -t $TAG_VER -t $TAG_FULL $DIGESTS
           
