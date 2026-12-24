@@ -1,6 +1,6 @@
 FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
 
-# renovate: iperf3=3.20-r0
+# renovate: iperf3=3.22.2-r0
 ARG IPERF3_VERSION
 
 # Metadata
