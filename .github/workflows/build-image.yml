@@ -94,7 +94,7 @@ jobs:
 
       - name: Run Trivy scanner
         if: matrix.platform == 'linux/amd64'
-        uses: aquasecurity/trivy-action@master
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           image-ref: 'local-test:latest'
           format: 'sarif'
@@ -112,7 +112,7 @@ jobs:
 
       - name: Check Trivy Break Build
         if: matrix.platform == 'linux/amd64'
-        uses: aquasecurity/trivy-action@master
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           image-ref: 'local-test:latest'
           format: 'table'
@@ -218,7 +218,7 @@ jobs:
           cosign sign --registry-referrers-mode oci-1-1 --yes --recursive "${{ env.IMAGE_NAME }}@${{ env.FINAL_DIGEST }}"
 
       - name: Attest Build Provenance (SLSA v1)
-        uses: actions/attest-build-provenance@v4
+        uses: actions/attest@v4
         with:
           subject-name: index.docker.io/${{ env.IMAGE_NAME }}
           subject-digest: ${{ env.FINAL_DIGEST }}
@@ -233,7 +233,7 @@ jobs:
           output-file: sbom.spdx.json
 
       - name: Attest SBOM
-        uses: actions/attest-sbom@v4
+        uses: actions/attest@v4
         with:
           subject-name: index.docker.io/${{ env.IMAGE_NAME }}
           subject-digest: ${{ env.FINAL_DIGEST }}
