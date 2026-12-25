@@ -1,0 +1,19 @@
+FROM alpine:edge@sha256:2dea97a48e36f00d50cb2bb9dda99384da355affd1e2041e85dcf20321d9cc83
+
+# renovate: iperf3=3.22.2-r0
+ARG IPERF3_VERSION
+
+# Metadata
+LABEL maintainer="mikaeloduh"
+LABEL description="Minimal iperf3 image based on Alpine Edge"
+
+RUN apk upgrade --no-cache \
+    && apk add --no-cache "iperf3${IPERF3_VERSION:+=$IPERF3_VERSION}"
+
+RUN adduser -D -u 1000 iperfuser
+USER iperfuser
+
+EXPOSE 5201/tcp 5201/udp
+
+ENTRYPOINT ["iperf3"]
+CMD ["-s"]

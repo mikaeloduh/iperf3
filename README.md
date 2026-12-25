@@ -8,14 +8,6 @@
 
 Minimal iperf3 image based on Alpine
 
-## Dependency Updates
-
-Renovate updates the Alpine base image tag and digest and tracks `iperf3` in the
-matching Alpine package repository. An `iperf3` update changes the tracking
-comment in the Dockerfile and triggers CI. On each run, CI resolves `iperf3` from
-the base image's package repositories, pins that version for every architecture,
-and uses it for the published image tags.
-
 ## Supported Architectures
 
 * linux/amd64

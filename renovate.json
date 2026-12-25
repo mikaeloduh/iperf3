@@ -7,14 +7,14 @@
   "customManagers": [
     {
       "customType": "regex",
-      "managerFilePatterns": ["/^Dockerfile$/"],
+      "managerFilePatterns": ["/^Dockerfile(?:\\.edge)?$/"],
       "matchStrings": [
-        "(?:^|\\r?\\n)FROM[ \\t]+alpine:(?<alpineVersion>\\d+\\.\\d+)[^\\r\\n]*\\s+# renovate: iperf3=(?<currentValue>\\S+)"
+        "(?:^|\\r?\\n)FROM[ \\t]+alpine:(?<alpineVersion>\\d+\\.\\d+|edge)[^\\r\\n]*\\s+# renovate: iperf3=(?<currentValue>\\S+)"
       ],
       "datasourceTemplate": "apk",
       "depNameTemplate": "iperf3",
       "versioningTemplate": "apk",
-      "registryUrlTemplate": "https://dl-cdn.alpinelinux.org/alpine?branch=v{{{alpineVersion}}}&components=main&arch=x86_64"
+      "registryUrlTemplate": "https://dl-cdn.alpinelinux.org/alpine?branch={{#unless (equals alpineVersion 'edge')}}v{{/unless}}{{{alpineVersion}}}&components=main&arch=x86_64"
     }
   ],
   "packageRules": [
@@ -23,6 +23,10 @@
       "matchPackageNames": ["alpine"],
       "pinDigests": true,
       "groupName": "alpine base image"
+    },
+    {
+      "matchFileNames": ["Dockerfile.edge"],
+      "additionalBranchPrefix": "edge-"
     },
     {
       "description": "Automatically merge patch version and digest update",

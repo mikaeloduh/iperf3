@@ -18,248 +18,94 @@ permissions:
   id-token: write
   attestations: write
 
-env:
-  IMAGE_NAME: ${{ github.repository }}
-
 jobs:
-  resolve-version:
-    name: Resolve iperf3 version
+  changes:
+    name: Select images to build
     runs-on: ubuntu-latest
     permissions:
       contents: read
     outputs:
-      version: ${{ steps.iperf3.outputs.version }}
+      matrix: ${{ steps.images.outputs.matrix }}
+      has_images: ${{ steps.images.outputs.has_images }}
 
     steps:
-      - name: Checkout code
+      - name: Checkout commit history
+        if: github.event_name != 'workflow_dispatch'
         uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
 
-      - name: Resolve iperf3 from the Alpine base image
-        id: iperf3
+      - name: Select image variants
+        id: images
+        shell: bash
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          PUSH_AFTER_SHA: ${{ github.event.after }}
         run: |
-          base_image=$(awk '$1 == "FROM" { print $2; exit }' Dockerfile)
-          package=$(docker run --rm "$base_image" sh -ec 'apk add --no-cache iperf3 >&2; apk info -e -v iperf3')
-          if [[ ! "$package" =~ ^iperf3-([0-9][a-zA-Z0-9._-]*-r[0-9]+)$ ]]; then
-            echo "Unexpected iperf3 package version: $package" >&2
-            exit 1
-          fi
-          echo "version=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
+          stable=false
+          edge=false
 
-  build-bases:
-    name: Build ${{ matrix.platform }}
-    needs: resolve-version
-    runs-on: ${{ matrix.os }}
+          if [[ "$GITHUB_EVENT_NAME" == 'workflow_dispatch' ]]; then
+            stable=true
+            edge=true
+          else
+            if [[ "$GITHUB_EVENT_NAME" == 'pull_request' ]]; then
+              base="$PR_BASE_SHA"
+              head="$PR_HEAD_SHA"
+              range="$base...$head"
+            else
+              base="$PUSH_BEFORE_SHA"
+              head="$PUSH_AFTER_SHA"
+              range="$base..$head"
+            fi
+
+            for commit in "$base" "$head"; do
+              if ! git cat-file -e "$commit^{commit}" 2>/dev/null; then
+                echo "::error::Cannot select images because commit ${commit:-<empty>} is unavailable."
+                exit 1
+              fi
+            done
+
+            changed_files="$RUNNER_TEMP/changed-files"
+            git diff --name-only -z --no-renames "$range" -- > "$changed_files"
+            while IFS= read -r -d '' path; do
+              case "$path" in
+                Dockerfile) stable=true ;;
+                Dockerfile.edge) edge=true ;;
+                README.md) ;;
+                *)
+                  stable=true
+                  edge=true
+                  ;;
+              esac
+            done < "$changed_files"
+          fi
+
+          matrix=$(jq -cn --argjson stable "$stable" --argjson edge "$edge" '
+            {include: [
+              ({tag: "latest", dockerfile: "Dockerfile"} | select($stable)),
+              ({tag: "edge", dockerfile: "Dockerfile.edge"} | select($edge))
+            ]}')
+          echo "Selected image matrix: $matrix"
+          {
+            echo "matrix=$matrix"
+            echo "has_images=$(jq -r '.include | length > 0' <<< "$matrix")"
+          } >> "$GITHUB_OUTPUT"
+
+  image:
+    name: Image (${{ matrix.tag }})
+    needs: changes
+    if: needs.changes.outputs.has_images == 'true'
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            platform: linux/amd64
-            tag-suffix: amd64
-          - os: ubuntu-24.04-arm
-            platform: linux/arm64,linux/arm/v7
-            tag-suffix: arm64
-
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v7
-
-      - name: Set up QEMU for ARMv7
-        if: github.event_name != 'pull_request' && contains(matrix.platform, 'linux/arm/v7')
-        uses: docker/setup-qemu-action@v4
-        with:
-          platforms: arm
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
-
-      - name: Login to Docker Hub
-        if: github.event_name != 'pull_request'
-        uses: docker/login-action@v4
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-
-      - name: Build and load native test image
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          load: true
-          # Load only the runner's native variant. The ARM release also includes ARMv7.
-          platforms: linux/${{ matrix.tag-suffix }}
-          build-args: IPERF3_VERSION=${{ needs.resolve-version.outputs.version }}
-          tags: 'local-test:latest'
-          cache-from: type=gha,scope=${{ matrix.tag-suffix }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.tag-suffix }}
-
-      - name: Run Trivy scanner
-        if: matrix.platform == 'linux/amd64'
-        uses: aquasecurity/trivy-action@master
-        with:
-          image-ref: 'local-test:latest'
-          format: 'sarif'
-          output: 'trivy-results.sarif'
-          ignore-unfixed: true
-          vuln-type: 'os,library'
-          severity: 'CRITICAL,HIGH'
-
-      - name: Upload Trivy results
-        if: always() && matrix.platform == 'linux/amd64'
-        uses: github/codeql-action/upload-sarif@v4
-        with:
-          sarif_file: 'trivy-results.sarif'
-
-      - name: Check Trivy Break Build
-        if: matrix.platform == 'linux/amd64'
-        uses: aquasecurity/trivy-action@master
-        with:
-          image-ref: 'local-test:latest'
-          format: 'table'
-          exit-code: '1'
-          ignore-unfixed: true
-          vuln-type: 'os,library'
-          severity: 'CRITICAL,HIGH'
-
-      - name: Test native image
-        timeout-minutes: 2
-        run: ./scripts/smoke-test.sh local-test:latest
-
-      - name: Build and Push by Digest
-        id: build
-        if: github.event_name != 'pull_request'
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          platforms: ${{ matrix.platform }}
-          build-args: IPERF3_VERSION=${{ needs.resolve-version.outputs.version }}
-          provenance: false
-          sbom: false
-          outputs: type=image,name=${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
-          cache-from: type=gha,scope=${{ matrix.tag-suffix }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.tag-suffix }}
-
-      - name: Export Digest
-        if: github.event_name != 'pull_request'
-        run: |
-          mkdir -p /tmp/digests
-          digest="${{ steps.build.outputs.digest }}"
-          touch "/tmp/digests/${digest#sha256:}"
-          echo "Output Digest: $digest"
-
-      - name: Upload Digest
-        if: github.event_name != 'pull_request'
-        uses: actions/upload-artifact@v7
-        with:
-          name: digests-${{ matrix.tag-suffix }}
-          path: /tmp/digests/*
-          if-no-files-found: error
-          retention-days: 1
-
-  merge-tags:
-    needs: [resolve-version, build-bases]
-    if: github.event_name != 'pull_request'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
-      id-token: write
-      attestations: write
-
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v7
-
-      - name: Install Cosign
-        uses: sigstore/cosign-installer@v4.1.4
-
-      - name: Download Digests
-        uses: actions/download-artifact@v8
-        with:
-          pattern: digests-*
-          path: /tmp/digests
-          merge-multiple: true
-
-      - name: Login to Docker Hub
-        uses: docker/login-action@v4
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
-
-      - name: Create Manifest and Push
-        id: manifest
-        env:
-          APP_VERSION: ${{ needs.resolve-version.outputs.version }}
-        run: |
-          DIGESTS=$(printf '${{ env.IMAGE_NAME }}@sha256:%s ' $(ls /tmp/digests))
-          
-          TAG_LATEST="${{ env.IMAGE_NAME }}:latest"
-          TAG_VER="${{ env.IMAGE_NAME }}:${APP_VERSION}"
-          TAG_FULL="${{ env.IMAGE_NAME }}:${APP_VERSION}-${GITHUB_SHA::7}"
-          
-          docker buildx imagetools create -t $TAG_LATEST -t $TAG_VER -t $TAG_FULL $DIGESTS
-          
-          FINAL_DIGEST=$(docker buildx imagetools inspect $TAG_LATEST | grep "^Digest:" | awk '{print $2}')
-          
-          echo "Captured Digest: $FINAL_DIGEST"
-          echo "FINAL_DIGEST=$FINAL_DIGEST" >> $GITHUB_ENV
-
-      - name: Sign the published Docker image
-        env:
-          COSIGN_EXPERIMENTAL: '1'
-        run: |
-          echo "Signing image: ${{ env.IMAGE_NAME }}@${{ env.FINAL_DIGEST }}"
-          cosign sign --registry-referrers-mode oci-1-1 --yes --recursive "${{ env.IMAGE_NAME }}@${{ env.FINAL_DIGEST }}"
-
-      - name: Attest Build Provenance (SLSA v1)
-        uses: actions/attest-build-provenance@v4
-        with:
-          subject-name: index.docker.io/${{ env.IMAGE_NAME }}
-          subject-digest: ${{ env.FINAL_DIGEST }}
-          push-to-registry: true
-
-      - name: Generate SBOM
-        uses: anchore/sbom-action@v0
-        with:
-          image: ${{ env.IMAGE_NAME }}@${{ env.FINAL_DIGEST }}
-          format: spdx-json@2.3
-          output-file: sbom.spdx.json
-
-      - name: Attest SBOM
-        uses: actions/attest-sbom@v4
-        with:
-          subject-name: index.docker.io/${{ env.IMAGE_NAME }}
-          subject-digest: ${{ env.FINAL_DIGEST }}
-          sbom-path: sbom.spdx.json
-          push-to-registry: true
-
-      - name: Wait for consistency
-        run: sleep 10
-        
-      - name: Verify signature and attestations
-        run: |
-          IDENTITY_REGEXP="^https://github\.com/${{ github.repository }}/.+"
-          ISSUER="https://token.actions.githubusercontent.com"
-          IMAGE="${{ env.IMAGE_NAME }}@${{ env.FINAL_DIGEST }}"
-          
-          echo "Verifying image signature..."
-          cosign verify \
-            --certificate-identity-regexp "$IDENTITY_REGEXP" \
-            --certificate-oidc-issuer "$ISSUER" \
-            "$IMAGE"
-
-          echo "Verifying SLSA provenance attestation..."
-          cosign verify-attestation \
-            --type https://slsa.dev/provenance/v1 \
-            --certificate-identity-regexp "$IDENTITY_REGEXP" \
-            --certificate-oidc-issuer "$ISSUER" \
-            "$IMAGE"
-          
-          echo "Verifying SBOM attestation..."
-          cosign verify-attestation \
-            --type https://spdx.dev/Document/v2.3 \
-            --certificate-identity-regexp "$IDENTITY_REGEXP" \
-            --certificate-oidc-issuer "$ISSUER" \
-            "$IMAGE"
+      matrix: ${{ fromJSON(needs.changes.outputs.matrix) }}
+    uses: ./.github/workflows/build-image.yml
+    with:
+      dockerfile: ${{ matrix.dockerfile }}
+      tag: ${{ matrix.tag }}
+    secrets:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
