@@ -7,26 +7,24 @@
   "customManagers": [
     {
       "customType": "regex",
-      "managerFilePatterns": ["/^Dockerfile(?:\\.edge)?$/"],
+      "managerFilePatterns": ["/^Dockerfile$/"],
       "matchStrings": [
-        "(?:^|\\r?\\n)FROM[ \\t]+alpine:(?<alpineVersion>\\d+\\.\\d+|edge)[^\\r\\n]*\\s+# renovate: iperf3=(?<currentValue>\\S+)"
+        "(?:^|\\n)ARG IPERF3_VERSION=(?<currentValue>\\d+\\.\\d+(?:\\.\\d+)?)\\r?\\nARG IPERF3_SHA256=(?<currentDigest>[a-f0-9]{64})"
       ],
-      "datasourceTemplate": "apk",
-      "depNameTemplate": "iperf3",
-      "versioningTemplate": "apk",
-      "registryUrlTemplate": "https://dl-cdn.alpinelinux.org/alpine?branch={{#unless (equals alpineVersion 'edge')}}v{{/unless}}{{{alpineVersion}}}&components=main&arch=x86_64"
+      "datasourceTemplate": "github-release-attachments",
+      "depNameTemplate": "esnet/iperf",
+      "versioningTemplate": "semver-coerced"
     }
   ],
   "packageRules": [
     {
       "matchDatasources": ["docker"],
-      "matchPackageNames": ["alpine"],
-      "pinDigests": true,
-      "groupName": "alpine base image"
+      "matchPackageNames": ["gcc"],
+      "allowedVersions": "/^15$/"
     },
     {
-      "matchFileNames": ["Dockerfile.edge"],
-      "additionalBranchPrefix": "edge-"
+      "matchPackageNames": ["esnet/iperf"],
+      "allowedVersions": "/^\\d+\\.\\d+(?:\\.\\d+)?$/"
     },
     {
       "description": "Automatically merge patch version and digest update",

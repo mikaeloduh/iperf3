@@ -19,93 +19,10 @@ permissions:
   attestations: write
 
 jobs:
-  changes:
-    name: Select images to build
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    outputs:
-      matrix: ${{ steps.images.outputs.matrix }}
-      has_images: ${{ steps.images.outputs.has_images }}
-
-    steps:
-      - name: Checkout commit history
-        if: github.event_name != 'workflow_dispatch'
-        uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Select image variants
-        id: images
-        shell: bash
-        env:
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          PUSH_BEFORE_SHA: ${{ github.event.before }}
-          PUSH_AFTER_SHA: ${{ github.event.after }}
-        run: |
-          stable=false
-          edge=false
-
-          if [[ "$GITHUB_EVENT_NAME" == 'workflow_dispatch' ]]; then
-            stable=true
-            edge=true
-          else
-            if [[ "$GITHUB_EVENT_NAME" == 'pull_request' ]]; then
-              base="$PR_BASE_SHA"
-              head="$PR_HEAD_SHA"
-              range="$base...$head"
-            else
-              base="$PUSH_BEFORE_SHA"
-              head="$PUSH_AFTER_SHA"
-              range="$base..$head"
-            fi
-
-            for commit in "$base" "$head"; do
-              if ! git cat-file -e "$commit^{commit}" 2>/dev/null; then
-                echo "::error::Cannot select images because commit ${commit:-<empty>} is unavailable."
-                exit 1
-              fi
-            done
-
-            changed_files="$RUNNER_TEMP/changed-files"
-            git diff --name-only -z --no-renames "$range" -- > "$changed_files"
-            while IFS= read -r -d '' path; do
-              case "$path" in
-                Dockerfile) stable=true ;;
-                Dockerfile.edge) edge=true ;;
-                README.md) ;;
-                *)
-                  stable=true
-                  edge=true
-                  ;;
-              esac
-            done < "$changed_files"
-          fi
-
-          matrix=$(jq -cn --argjson stable "$stable" --argjson edge "$edge" '
-            {include: [
-              ({tag: "latest", dockerfile: "Dockerfile"} | select($stable)),
-              ({tag: "edge", dockerfile: "Dockerfile.edge"} | select($edge))
-            ]}')
-          echo "Selected image matrix: $matrix"
-          {
-            echo "matrix=$matrix"
-            echo "has_images=$(jq -r '.include | length > 0' <<< "$matrix")"
-          } >> "$GITHUB_OUTPUT"
-
   image:
-    name: Image (${{ matrix.tag }})
-    needs: changes
-    if: needs.changes.outputs.has_images == 'true'
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.changes.outputs.matrix) }}
     uses: ./.github/workflows/build-image.yml
     with:
-      dockerfile: ${{ matrix.dockerfile }}
-      tag: ${{ matrix.tag }}
+      publish: ${{ github.ref == 'refs/heads/master' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
     secrets:
       DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
       DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}

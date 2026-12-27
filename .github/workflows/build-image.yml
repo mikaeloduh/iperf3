@@ -3,12 +3,9 @@ name: Build iperf3 image
 on:
   workflow_call:
     inputs:
-      dockerfile:
+      publish:
         required: true
-        type: string
-      tag:
-        required: true
-        type: string
+        type: boolean
     secrets:
       DOCKERHUB_USERNAME:
         required: false
@@ -17,36 +14,10 @@ on:
 
 env:
   IMAGE_NAME: ${{ github.repository }}
-  IMAGE_TAG: ${{ inputs.tag }}
-  DOCKERFILE: ${{ inputs.dockerfile }}
 
 jobs:
-  resolve-version:
-    name: Resolve iperf3 version
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    outputs:
-      version: ${{ steps.iperf3.outputs.version }}
-
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v7
-
-      - name: Resolve iperf3 from the Alpine base image
-        id: iperf3
-        run: |
-          base_image=$(awk '$1 == "FROM" { print $2; exit }' "$DOCKERFILE")
-          package=$(docker run --rm "$base_image" sh -ec 'apk add --no-cache iperf3 >&2; apk info -e -v iperf3')
-          if [[ ! "$package" =~ ^iperf3-([0-9][a-zA-Z0-9._-]*-r[0-9]+)$ ]]; then
-            echo "Unexpected iperf3 package version: $package" >&2
-            exit 1
-          fi
-          echo "version=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
-
-  build-bases:
+  build:
     name: Build ${{ matrix.platform }}
-    needs: resolve-version
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -56,15 +27,18 @@ jobs:
             platform: linux/amd64
             tag-suffix: amd64
           - os: ubuntu-24.04-arm
-            platform: linux/arm64,linux/arm/v7
+            platform: linux/arm64
             tag-suffix: arm64
+          - os: ubuntu-24.04-arm
+            platform: linux/arm/v7
+            tag-suffix: armv7
 
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
 
       - name: Set up QEMU for ARMv7
-        if: github.event_name != 'pull_request' && contains(matrix.platform, 'linux/arm/v7')
+        if: matrix.platform == 'linux/arm/v7'
         uses: docker/setup-qemu-action@v4
         with:
           platforms: arm
@@ -73,24 +47,21 @@ jobs:
         uses: docker/setup-buildx-action@v4
 
       - name: Login to Docker Hub
-        if: github.event_name != 'pull_request'
+        if: inputs.publish
         uses: docker/login-action@v4
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Build and load native test image
+      - name: Build and load test image
         uses: docker/build-push-action@v7
         with:
           context: .
-          file: ${{ env.DOCKERFILE }}
           load: true
-          # Load only the runner's native variant. The ARM release also includes ARMv7.
-          platforms: linux/${{ matrix.tag-suffix }}
-          build-args: IPERF3_VERSION=${{ needs.resolve-version.outputs.version }}
+          platforms: ${{ matrix.platform }}
           tags: 'local-test:latest'
-          cache-from: type=gha,scope=${{ inputs.tag }}-${{ matrix.tag-suffix }}
-          cache-to: type=gha,mode=max,scope=${{ inputs.tag }}-${{ matrix.tag-suffix }}
+          cache-from: type=gha,scope=${{ matrix.tag-suffix }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.tag-suffix }}
 
       - name: Run Trivy scanner
         if: matrix.platform == 'linux/amd64'
@@ -108,7 +79,7 @@ jobs:
         uses: github/codeql-action/upload-sarif@v4
         with:
           sarif_file: 'trivy-results.sarif'
-          category: trivy-${{ inputs.tag }}
+          category: trivy-latest
 
       - name: Check Trivy Break Build
         if: matrix.platform == 'linux/amd64'
@@ -121,27 +92,27 @@ jobs:
           vuln-type: 'os,library'
           severity: 'CRITICAL,HIGH'
 
-      - name: Test native image
+      - name: Test image
+        env:
+          DOCKER_DEFAULT_PLATFORM: ${{ matrix.platform }}
         timeout-minutes: 2
         run: ./scripts/smoke-test.sh local-test:latest
 
       - name: Build and Push by Digest
         id: build
-        if: github.event_name != 'pull_request'
+        if: inputs.publish
         uses: docker/build-push-action@v7
         with:
           context: .
-          file: ${{ env.DOCKERFILE }}
           platforms: ${{ matrix.platform }}
-          build-args: IPERF3_VERSION=${{ needs.resolve-version.outputs.version }}
           provenance: false
           sbom: false
           outputs: type=image,name=${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
-          cache-from: type=gha,scope=${{ inputs.tag }}-${{ matrix.tag-suffix }}
-          cache-to: type=gha,mode=max,scope=${{ inputs.tag }}-${{ matrix.tag-suffix }}
+          cache-from: type=gha,scope=${{ matrix.tag-suffix }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.tag-suffix }}
 
       - name: Export Digest
-        if: github.event_name != 'pull_request'
+        if: inputs.publish
         run: |
           mkdir -p /tmp/digests
           digest="${{ steps.build.outputs.digest }}"
@@ -149,17 +120,17 @@ jobs:
           echo "Output Digest: $digest"
 
       - name: Upload Digest
-        if: github.event_name != 'pull_request'
+        if: inputs.publish
         uses: actions/upload-artifact@v7
         with:
-          name: digests-${{ inputs.tag }}-${{ matrix.tag-suffix }}
+          name: digests-${{ matrix.tag-suffix }}
           path: /tmp/digests/*
           if-no-files-found: error
           retention-days: 1
 
   merge-tags:
-    needs: [resolve-version, build-bases]
-    if: github.event_name != 'pull_request'
+    needs: build
+    if: inputs.publish
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -177,7 +148,7 @@ jobs:
       - name: Download Digests
         uses: actions/download-artifact@v8
         with:
-          pattern: digests-${{ inputs.tag }}-*
+          pattern: digests-*
           path: /tmp/digests
           merge-multiple: true
 
@@ -191,13 +162,13 @@ jobs:
         uses: docker/setup-buildx-action@v4
 
       - name: Create Manifest and Push
-        env:
-          APP_VERSION: ${{ needs.resolve-version.outputs.version }}
         run: |
-          tags=(-t "${IMAGE_NAME}:${IMAGE_TAG}")
-          if [[ "$IMAGE_TAG" == latest ]]; then
-            tags+=(-t "${IMAGE_NAME}:${APP_VERSION}" -t "${IMAGE_NAME}:${APP_VERSION}-${GITHUB_SHA::7}")
+          version=$(sed -n 's/^ARG IPERF3_VERSION=//p' Dockerfile)
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+            echo "Invalid iperf3 release version: $version" >&2
+            exit 1
           fi
+          tags=(-t "${IMAGE_NAME}:latest" -t "${IMAGE_NAME}:${version}" -t "${IMAGE_NAME}:${version}-${GITHUB_SHA::7}")
 
           images=()
           for digest in /tmp/digests/*; do
@@ -229,7 +200,7 @@ jobs:
         with:
           image: ${{ env.IMAGE_NAME }}@${{ env.FINAL_DIGEST }}
           format: spdx-json@2.3
-          artifact-name: sbom-${{ inputs.tag }}.spdx.json
+          artifact-name: sbom.spdx.json
           output-file: sbom.spdx.json
 
       - name: Attest SBOM
