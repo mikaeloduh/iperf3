@@ -35,16 +35,26 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             platform: linux/amd64
             tag-suffix: amd64
           - os: ubuntu-24.04-arm
             platform: linux/arm64
             tag-suffix: arm64
+          - os: ubuntu-24.04-arm
+            platform: linux/arm/v7
+            tag-suffix: armv7
 
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
+
+      # Register before Buildx so make check can execute cross-built tests.
+      - name: Set up QEMU for ARMv7 tests
+        if: matrix.platform == 'linux/arm/v7'
+        uses: docker/setup-qemu-action@v4
+        with:
+          platforms: arm
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
@@ -235,7 +245,7 @@ jobs:
           esac
 
           images=()
-          for arch in amd64 arm64; do
+          for arch in amd64 arm64 armv7; do
             directory="/tmp/digests/sbom-$arch"
             digest=$(cat "$directory/digest")
             [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
@@ -280,6 +290,14 @@ jobs:
           sbom-path: /tmp/digests/sbom-arm64/sbom.spdx.json
           push-to-registry: true
 
+      - name: Attest armv7 SBOM
+        uses: actions/attest@v4
+        with:
+          subject-name: index.docker.io/${{ env.IMAGE_NAME }}
+          subject-digest: ${{ env.DIGEST_ARMV7 }}
+          sbom-path: /tmp/digests/sbom-armv7/sbom.spdx.json
+          push-to-registry: true
+
       - name: Verify signature and attestations
         run: |
           IDENTITY_REGEXP="^https://github\.com/${{ github.repository }}/.+"
@@ -299,7 +317,7 @@ jobs:
 
           retry_cosign verify
           retry_cosign verify-attestation --type https://slsa.dev/provenance/v1
-          for digest in "$DIGEST_AMD64" "$DIGEST_ARM64"; do
+          for digest in "$DIGEST_AMD64" "$DIGEST_ARM64" "$DIGEST_ARMV7"; do
             IMAGE="${IMAGE_NAME}@$digest"
             retry_cosign verify-attestation --type https://spdx.dev/Document/v2.3
           done

@@ -10,7 +10,7 @@ fi
 
 # Keep the source container separate from the image under test and the Docker socket.
 source_image="local-test:source-$version-$(docker image inspect -f '{{.Architecture}}' "$image")"
-docker buildx build --load --target source -t "$source_image" .
+env -u DOCKER_DEFAULT_PLATFORM docker buildx build --load --target source -t "$source_image" .
 work=$(mktemp -d)
 cleanup() {
     if [[ -n $server ]]; then
@@ -23,7 +23,7 @@ server=
 mounts=()
 
 collect() {
-    docker run --rm -i --network none --user "$(id -u):$(id -g)" \
+    env -u DOCKER_DEFAULT_PLATFORM docker run --rm -i --network none --user "$(id -u):$(id -g)" \
         -v "$work:/cases" -w /cases "$source_image" bash -es
 }
 

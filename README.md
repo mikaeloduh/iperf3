@@ -17,6 +17,7 @@ Minimal iperf3 image built from `scratch` with OpenSSL and SCTP support.
 
 * linux/amd64
 * linux/arm64
+* linux/arm/v7
 
 ## Usage
 
