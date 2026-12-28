@@ -49,6 +49,17 @@ docker build -t mikaeloduh/iperf3:scratch-test .
 ./scripts/auth_test.sh mikaeloduh/iperf3:scratch-test
 ```
 
+For a different target, pass `--platform` to Buildx. The builder uses
+[xx](https://github.com/tonistiigi/xx) to select GCC and Debian libraries
+for the target. The builder and Docker runtime must be able to run target
+binaries (for example, via QEMU) for `make check` and the container tests.
+
+```bash
+docker buildx build --platform linux/arm/v7 --load -t iperf3:armv7-test .
+DOCKER_DEFAULT_PLATFORM=linux/arm/v7 ./scripts/test_commands.sh iperf3:armv7-test
+DOCKER_DEFAULT_PLATFORM=linux/arm/v7 ./scripts/auth_test.sh iperf3:armv7-test
+```
+
 ## Signatures & Attestations
 
 This image is signed via **Sigstore Keyless (OIDC)**, with **SLSA Provenance** and **SBOM** attached as **OCI 1.1 Referrers**.
