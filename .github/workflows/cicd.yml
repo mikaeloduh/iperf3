@@ -2,27 +2,304 @@ name: CI/CD Pipeline
 
 on:
   push:
-    branches: [ 'master' ]
+    branches: [ 'master', 'dev' ]
     paths-ignore:
       - 'README.md'
   pull_request:
-    branches: [ 'master' ]
+    branches: [ 'master', 'dev' ]
     paths-ignore:
       - 'README.md'
+  schedule:
+    - cron: '17 4 * * 1'
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
 
 permissions:
   contents: read
-  packages: write
   security-events: write
-  id-token: write
-  attestations: write
+
+env:
+  IMAGE_NAME: ${{ github.repository }}
 
 jobs:
-  image:
-    uses: ./.github/workflows/build-image.yml
-    with:
-      publish: ${{ github.ref == 'refs/heads/master' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
-    secrets:
-      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
-      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+  build:
+    name: Build ${{ matrix.platform }}
+    runs-on: ${{ matrix.os }}
+    env:
+      PUBLISH: ${{ (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/dev') && github.event_name != 'pull_request' }}
+    outputs:
+      publish: ${{ env.PUBLISH }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux/amd64
+            tag-suffix: amd64
+          - os: ubuntu-24.04-arm
+            platform: linux/arm64
+            tag-suffix: arm64
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Login to Docker Hub
+        if: env.PUBLISH == 'true'
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build and load test image
+        id: test-build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          load: true
+          provenance: false
+          sbom: false
+          no-cache: ${{ github.event_name == 'schedule' }}
+          platforms: ${{ matrix.platform }}
+          tags: 'local-test:ci'
+          cache-from: type=gha,scope=${{ matrix.tag-suffix }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.tag-suffix }}
+
+      - name: Generate platform SBOM
+        uses: anchore/sbom-action@v0
+        env:
+          SYFT_SOURCE_NAME: ${{ env.IMAGE_NAME }}
+          SYFT_FILE_METADATA_SELECTION: all
+          SYFT_FILE_METADATA_DIGESTS: sha1,sha256
+        with:
+          image: docker:local-test:ci
+          format: spdx-json@2.3
+          upload-artifact: false
+          output-file: syft.spdx.json
+
+      - name: Record iperf3 and its statically linked libraries
+        run: |
+          container=$(docker create local-test:ci)
+          trap 'docker rm "$container" >/dev/null' EXIT
+          docker cp "$container:/usr/share/licenses/static-libs.tsv" static-libs.tsv
+          version=$(docker inspect -f '{{index .Config.Labels "org.opencontainers.image.version"}}' "$container")
+          jq -e --rawfile inventory static-libs.tsv --arg version "$version" \
+            -f scripts/static-libs.jq syft.spdx.json > sbom.spdx.json
+
+      - name: Scan image with Trivy
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: 'local-test:ci'
+          format: json
+          output: trivy-image.json
+          ignore-unfixed: true
+
+      - name: Scan static libraries and verify Trivy coverage
+        shell: bash
+        run: |
+          # scratch has no OS. Select advisories for the libraries' build distribution.
+          distro=$(cut -f4 static-libs.tsv | sort -u | tr - /)
+          trivy sbom --cache-dir .cache/trivy --distro "$distro" --list-all-pkgs \
+            --ignore-unfixed --format json --output trivy-sbom.json sbom.spdx.json
+
+          # Trivy can exit successfully with no packages if it cannot identify the OS.
+          cut -f1,2 static-libs.tsv | sort -u > expected-libs.tsv
+          jq -er --arg distro "$distro" '
+            select((.Metadata.OS | .Family + "/" + .Name) == $distro)
+            | .Results[] | select(.Class == "os-pkgs" and .Type == "debian")
+            | .Packages[] | [.SrcName, .SrcVersion] | @tsv
+          ' trivy-sbom.json | sort -u | diff -u expected-libs.tsv -
+
+      - name: Convert Trivy reports and check severity
+        run: |
+          trivy convert --format sarif --output trivy-image.sarif trivy-image.json
+          trivy convert --format sarif --output trivy-sbom.sarif trivy-sbom.json
+          trivy convert --format table --severity HIGH,CRITICAL --exit-code 1 trivy-image.json
+          trivy convert --format table --severity HIGH,CRITICAL --exit-code 1 trivy-sbom.json
+
+      - name: Upload image findings
+        if: always() && hashFiles('trivy-image.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: trivy-image.sarif
+          category: trivy-image-${{ matrix.tag-suffix }}
+
+      - name: Upload SBOM findings
+        if: always() && hashFiles('trivy-sbom.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: trivy-sbom.sarif
+          category: trivy-sbom-${{ matrix.tag-suffix }}
+
+      - name: Run upstream test_commands.sh on the final image
+        env:
+          DOCKER_DEFAULT_PLATFORM: ${{ matrix.platform }}
+        timeout-minutes: 10
+        run: ./scripts/test_commands.sh local-test:ci
+
+      - name: Run upstream auth_test.sh on the final image
+        env:
+          DOCKER_DEFAULT_PLATFORM: ${{ matrix.platform }}
+        timeout-minutes: 2
+        run: ./scripts/auth_test.sh local-test:ci
+
+      - name: Build and Push by Digest
+        id: build
+        if: env.PUBLISH == 'true'
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          provenance: false
+          sbom: false
+          outputs: type=image,name=${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
+
+      - name: Verify the published image matches the scanned image
+        if: env.PUBLISH == 'true'
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          SCANNED_CONFIG: ${{ fromJSON(steps.test-build.outputs.metadata)['containerimage.config.digest'] }}
+          PUSHED_CONFIG: ${{ fromJSON(steps.build.outputs.metadata)['containerimage.config.digest'] }}
+        run: |
+          if [[ -z "$SCANNED_CONFIG" || "$SCANNED_CONFIG" != "$PUSHED_CONFIG" ]]; then
+            echo "Image config mismatch. Scanned $SCANNED_CONFIG, pushed $PUSHED_CONFIG" >&2
+            exit 1
+          fi
+          echo "$DIGEST" > digest
+
+      - name: Upload platform digest and SBOM
+        if: env.PUBLISH == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: sbom-${{ matrix.tag-suffix }}
+          path: |
+            digest
+            sbom.spdx.json
+          if-no-files-found: error
+
+  merge-tags:
+    needs: build
+    if: needs.build.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@v4.1.4
+
+      - name: Download platform metadata
+        uses: actions/download-artifact@v8
+        with:
+          pattern: sbom-*
+          path: /tmp/digests
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Create Manifest and Push
+        run: |
+          version=$(sed -n 's/^ARG IPERF3_VERSION=//p' Dockerfile)
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+            echo "Invalid iperf3 release version: $version" >&2
+            exit 1
+          fi
+          case "$GITHUB_REF" in
+            refs/heads/dev)
+              tags=(-t "${IMAGE_NAME}:dev")
+              ;;
+            refs/heads/master)
+              tags=(-t "${IMAGE_NAME}:latest" -t "${IMAGE_NAME}:${version}" -t "${IMAGE_NAME}:${version}-${GITHUB_SHA::7}")
+              ;;
+            *)
+              echo "Unexpected publish ref: $GITHUB_REF" >&2
+              exit 1
+              ;;
+          esac
+
+          images=()
+          for arch in amd64 arm64; do
+            directory="/tmp/digests/sbom-$arch"
+            digest=$(cat "$directory/digest")
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+            test -s "$directory/sbom.spdx.json"
+            echo "DIGEST_${arch^^}=$digest" >> "$GITHUB_ENV"
+            images+=("${IMAGE_NAME}@$digest")
+          done
+
+          metadata_file="$RUNNER_TEMP/manifest.json"
+          docker buildx imagetools create --metadata-file "$metadata_file" "${tags[@]}" "${images[@]}"
+          final_digest=$(jq -er '."containerimage.descriptor".digest' "$metadata_file")
+          echo "Captured Digest: $final_digest"
+          echo "FINAL_DIGEST=$final_digest" >> "$GITHUB_ENV"
+
+      - name: Sign the published Docker image
+        env:
+          COSIGN_EXPERIMENTAL: '1'
+        run: |
+          echo "Signing image: ${{ env.IMAGE_NAME }}@${{ env.FINAL_DIGEST }}"
+          cosign sign --registry-referrers-mode oci-1-1 --yes --recursive "${{ env.IMAGE_NAME }}@${{ env.FINAL_DIGEST }}"
+
+      - name: Attest Build Provenance (SLSA v1)
+        uses: actions/attest@v4
+        with:
+          subject-name: index.docker.io/${{ env.IMAGE_NAME }}
+          subject-digest: ${{ env.FINAL_DIGEST }}
+          push-to-registry: true
+
+      - name: Attest amd64 SBOM
+        uses: actions/attest@v4
+        with:
+          subject-name: index.docker.io/${{ env.IMAGE_NAME }}
+          subject-digest: ${{ env.DIGEST_AMD64 }}
+          sbom-path: /tmp/digests/sbom-amd64/sbom.spdx.json
+          push-to-registry: true
+
+      - name: Attest arm64 SBOM
+        uses: actions/attest@v4
+        with:
+          subject-name: index.docker.io/${{ env.IMAGE_NAME }}
+          subject-digest: ${{ env.DIGEST_ARM64 }}
+          sbom-path: /tmp/digests/sbom-arm64/sbom.spdx.json
+          push-to-registry: true
+
+      - name: Verify signature and attestations
+        run: |
+          IDENTITY_REGEXP="^https://github\.com/${{ github.repository }}/.+"
+          ISSUER="https://token.actions.githubusercontent.com"
+          IMAGE="${{ env.IMAGE_NAME }}@${{ env.FINAL_DIGEST }}"
+
+          retry_cosign() {
+            for delay in 0 1 2 4 8 16; do
+              sleep "$delay"
+              if cosign "$@" --certificate-identity-regexp "$IDENTITY_REGEXP" \
+                  --certificate-oidc-issuer "$ISSUER" "$IMAGE"; then
+                return 0
+              fi
+            done
+            return 1
+          }
+
+          retry_cosign verify
+          retry_cosign verify-attestation --type https://slsa.dev/provenance/v1
+          for digest in "$DIGEST_AMD64" "$DIGEST_ARM64"; do
+            IMAGE="${IMAGE_NAME}@$digest"
+            retry_cosign verify-attestation --type https://spdx.dev/Document/v2.3
+          done
