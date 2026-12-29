@@ -17,7 +17,7 @@ FROM base AS builder
 COPY --from=xx / /
 ARG TARGETPLATFORM
 RUN xx-apt-get install -y --no-install-recommends \
-    binutils gcc libc6-dev libssl-dev libsctp-dev zlib1g-dev libzstd-dev
+    gcc libssl-dev libsctp-dev zlib1g-dev libzstd-dev
 
 WORKDIR /build
 COPY --from=source /build/ ./
